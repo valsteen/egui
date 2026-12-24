@@ -847,25 +847,26 @@ impl WgpuWinitRunning<'_> {
 
         egui_winit.handle_platform_output_with_event_loop(window, event_loop, platform_output);
 
-        let root_hides_this_pass = viewport_output
-            .get(&ViewportId::ROOT)
+        let viewport_hides_this_pass = viewport_output
+            .get(&viewport_id)
             .and_then(|out| winit_integration::last_visible_command(&out.commands))
             == Some(false);
-        let skip_first_hidden_paint = integration.is_first_frame() && root_hides_this_pass;
+        let skip_first_hidden_paint = integration.is_first_frame()
+            && viewport_id == ViewportId::ROOT
+            && viewport_hides_this_pass;
         let wants_paint = viewport
             .actions_requested
             .iter()
             .any(egui_winit::ActionRequested::wants_paint);
         if skip_first_hidden_paint {
             integration.skip_first_show();
+        }
+        if viewport_hides_this_pass {
             painter.set_revealing(viewport_id, false);
         }
 
-        let use_reveal_tx = revealing_this_pass || integration.is_first_frame();
-        let reveal_tx = use_reveal_tx.then(egui_wgpu::winit::begin_reveal_transaction);
-
         let should_paint =
-            (is_visible || revealing_this_pass) && (!skip_first_hidden_paint || wants_paint);
+            (is_visible || revealing_this_pass) && (!viewport_hides_this_pass || wants_paint);
         let vsync_secs = if should_paint {
             let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
 
@@ -934,13 +935,13 @@ impl WgpuWinitRunning<'_> {
             viewports,
             painter,
             viewport_from_window,
+            should_paint.then_some(viewport_id),
         );
 
         // Prune dead viewports:
         viewports.retain(|id, _| active_viewports_ids.contains(id));
         viewport_from_window.retain(|_, id| active_viewports_ids.contains(id));
         painter.gc_viewports(&active_viewports_ids);
-        drop(reveal_tx);
 
         let window = viewport_from_window
             .get(&window_id)
@@ -1376,6 +1377,7 @@ fn render_immediate_viewport(
         viewports,
         painter,
         viewport_from_window,
+        Some(ids.this),
     );
 }
 
@@ -1400,6 +1402,7 @@ fn handle_viewport_output(
     viewports: &mut Viewports,
     painter: &mut egui_wgpu::winit::Painter,
     viewport_from_window: &mut HashMap<WindowId, ViewportId>,
+    painted_viewport_id: Option<ViewportId>,
 ) {
     for (
         viewport_id,
@@ -1422,7 +1425,10 @@ fn handle_viewport_output(
 
         match winit_integration::last_visible_command(&commands) {
             Some(false) => painter.set_revealing(viewport_id, false),
-            Some(true) if viewport.info.visible() == Some(false) => {
+            Some(true)
+                if viewport.info.visible() == Some(false)
+                    && painted_viewport_id != Some(viewport_id) =>
+            {
                 painter.prepare_reveal(viewport_id);
             }
             Some(true) | None => {}

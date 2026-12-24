@@ -894,11 +894,13 @@ impl GlowWinitRunning<'_> {
 
         egui_winit.handle_platform_output_with_event_loop(&window, event_loop, platform_output);
 
-        let root_hides_this_pass = viewport_output
-            .get(&ViewportId::ROOT)
+        let viewport_hides_this_pass = viewport_output
+            .get(&viewport_id)
             .and_then(|out| last_visible_command(&out.commands))
             == Some(false);
-        let skip_first_hidden_paint = integration.is_first_frame() && root_hides_this_pass;
+        let skip_first_hidden_paint = integration.is_first_frame()
+            && viewport_id == ViewportId::ROOT
+            && viewport_hides_this_pass;
         let wants_paint = viewport
             .actions_requested
             .iter()
@@ -908,7 +910,7 @@ impl GlowWinitRunning<'_> {
         }
 
         let should_paint =
-            (is_visible || revealing_this_pass) && (!skip_first_hidden_paint || wants_paint);
+            (is_visible || revealing_this_pass) && (!viewport_hides_this_pass || wants_paint);
         if should_paint {
             let clipped_primitives = integration.egui_ctx.tessellate(shapes, pixels_per_point);
 
