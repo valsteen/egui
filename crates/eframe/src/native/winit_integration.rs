@@ -185,6 +185,14 @@ pub enum EventResult {
     Exit,
 }
 
+/// Returns the final `ViewportCommand::Visible` value in `commands`, if any.
+pub(crate) fn last_visible_command(commands: &[egui::ViewportCommand]) -> Option<bool> {
+    commands.iter().rev().find_map(|command| match command {
+        egui::ViewportCommand::Visible(visible) => Some(*visible),
+        _ => None,
+    })
+}
+
 #[cfg(feature = "accesskit")]
 pub(crate) fn on_accesskit_window_event(
     egui_winit: &mut egui_winit::State,
@@ -215,5 +223,36 @@ pub(crate) fn on_accesskit_window_event(
             // so there's no need to repaint.
             EventResult::Wait
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::last_visible_command;
+    use egui::ViewportCommand;
+
+    #[test]
+    fn last_visible_command_returns_final_visibility() {
+        assert_eq!(last_visible_command(&[]), None);
+        assert_eq!(last_visible_command(&[ViewportCommand::Focus]), None);
+        assert_eq!(
+            last_visible_command(&[ViewportCommand::Visible(true), ViewportCommand::Focus]),
+            Some(true)
+        );
+        assert_eq!(
+            last_visible_command(&[
+                ViewportCommand::Visible(false),
+                ViewportCommand::Focus,
+                ViewportCommand::Visible(true),
+            ]),
+            Some(true)
+        );
+        assert_eq!(
+            last_visible_command(&[
+                ViewportCommand::Visible(true),
+                ViewportCommand::Visible(false),
+            ]),
+            Some(false)
+        );
     }
 }

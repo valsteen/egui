@@ -409,6 +409,37 @@ impl EpiIntegration {
         logic_output
     }
 
+    /// Runs `App::ui` immediately after [`Self::update_logic_only`] requested
+    /// `ViewportCommand::Visible(true)` while hidden, without calling `App::logic` again.
+    pub fn update_ui_after_reveal_logic(
+        &mut self,
+        app: &mut dyn epi::App,
+        logic_platform_output: egui::PlatformOutput,
+        logic_viewport_commands: egui::OrderedViewportIdMap<Vec<egui::ViewportCommand>>,
+    ) -> egui::FullOutput {
+        let raw_input = core::mem::take(&mut self.pending_raw_input);
+        let full_output = run_ui_after_reveal_logic(
+            &self.egui_ctx,
+            raw_input,
+            logic_platform_output,
+            logic_viewport_commands,
+            |ui| {
+                profiling::scope!("App::ui (reveal)");
+                app.ui(ui, &mut self.frame);
+            },
+        );
+        self.pending_full_output.append(full_output);
+        core::mem::take(&mut self.pending_full_output)
+    }
+
+    pub fn is_first_frame(&self) -> bool {
+        self.is_first_frame
+    }
+
+    pub fn skip_first_show(&mut self) {
+        self.is_first_frame = false;
+    }
+
     /// Prepend any input we couldn't give to egui earlier, set the time, and run the app hook.
     fn prepare_raw_input(
         &mut self,
@@ -533,4 +564,61 @@ pub fn load_egui_memory(_storage: Option<&dyn epi::Storage>) -> Option<egui::Mem
     }
     #[cfg(not(feature = "persistence"))]
     None
+}
+
+fn run_ui_after_reveal_logic(
+    egui_ctx: &egui::Context,
+    raw_input: egui::RawInput,
+    mut logic_platform_output: egui::PlatformOutput,
+    logic_viewport_commands: egui::OrderedViewportIdMap<Vec<egui::ViewportCommand>>,
+    ui_cb: impl FnMut(&mut egui::Ui),
+) -> egui::FullOutput {
+    let mut full_output = egui_ctx.run_ui(raw_input, ui_cb);
+    logic_platform_output.append(full_output.platform_output);
+    full_output.platform_output = logic_platform_output;
+    for (id, mut commands) in logic_viewport_commands {
+        if let Some(entry) = full_output.viewport_output.get_mut(&id) {
+            commands.append(&mut entry.commands);
+            entry.commands = commands;
+        }
+    }
+    full_output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run_ui_after_reveal_logic;
+    use egui::{RawInput, ViewportCommand, ViewportId};
+
+    #[test]
+    fn reveal_ui_runs_once_and_prepends_logic_commands() {
+        let ctx = egui::Context::default();
+        let mut logic_calls = 0;
+        let mut ui_calls = 0;
+
+        let logic_output = ctx.run_logic(&RawInput::default(), |ctx| {
+            logic_calls += 1;
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        });
+
+        let mut full_output = run_ui_after_reveal_logic(
+            &ctx,
+            RawInput::default(),
+            logic_output.platform_output,
+            logic_output.viewport_commands,
+            |ui| {
+                ui_calls += 1;
+                ui.ctx().send_viewport_cmd(ViewportCommand::Focus);
+            },
+        );
+        full_output.textures_delta.clear();
+
+        assert_eq!(logic_calls, 1);
+        assert_eq!(ui_calls, 1);
+        let commands = &full_output.viewport_output[&ViewportId::ROOT].commands;
+        assert_eq!(
+            &commands[..2],
+            &[ViewportCommand::Visible(true), ViewportCommand::Focus]
+        );
+    }
 }

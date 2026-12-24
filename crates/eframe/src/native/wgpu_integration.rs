@@ -724,11 +724,17 @@ impl WgpuWinitRunning<'_> {
             (viewport_ui_cb, raw_input, is_visible, show_ui)
         };
 
-        if !show_ui {
+        let mut revealing_this_pass = false;
+        let full_output = if show_ui {
+            // Runs the update, which could call immediate viewports,
+            // so make sure we hold no locks here!
+            integration.update(app.as_mut(), viewport_ui_cb.as_deref(), raw_input)
+        } else {
             // Nothing will be shown, so we run no egui pass at all.
             // That way all ui state is left untouched, and is still there
             // when this viewport becomes visible again.
             let is_root_viewport = viewport_ui_cb.is_none();
+            let mut reveal_output = None;
             if is_root_viewport {
                 // The app logic keeps ticking, so it can e.g. ask to be shown again:
                 let egui::LogicOutput {
@@ -736,52 +742,64 @@ impl WgpuWinitRunning<'_> {
                     viewport_commands,
                 } = integration.update_logic_only(app.as_mut(), raw_input);
 
-                let mut shared_mut = shared.borrow_mut();
-                let SharedState { viewports, .. } = &mut *shared_mut;
+                let final_visibility = viewport_commands
+                    .get(&viewport_id)
+                    .and_then(|commands| winit_integration::last_visible_command(commands));
 
-                if let Some(viewport) = viewports.get_mut(&viewport_id) {
-                    viewport.info.events.clear(); // they should have been processed
-                    if let Viewport {
-                        window: Some(window),
-                        egui_winit: Some(egui_winit),
-                        ..
-                    } = viewport
-                    {
-                        egui_winit.handle_platform_output_with_event_loop(
-                            window,
-                            event_loop,
-                            platform_output,
-                        );
+                if final_visibility == Some(true) {
+                    revealing_this_pass = true;
+                    shared.borrow_mut().painter.prepare_reveal(viewport_id);
+                    reveal_output = Some(integration.update_ui_after_reveal_logic(
+                        app.as_mut(),
+                        platform_output,
+                        viewport_commands,
+                    ));
+                } else {
+                    let mut shared_mut = shared.borrow_mut();
+                    let SharedState { viewports, .. } = &mut *shared_mut;
+
+                    if let Some(viewport) = viewports.get_mut(&viewport_id) {
+                        viewport.info.events.clear(); // they should have been processed
+                        if let Viewport {
+                            window: Some(window),
+                            egui_winit: Some(egui_winit),
+                            ..
+                        } = viewport
+                        {
+                            egui_winit.handle_platform_output_with_event_loop(
+                                window,
+                                event_loop,
+                                platform_output,
+                            );
+                        }
                     }
-                }
 
-                for (id, commands) in viewport_commands {
-                    if let Some(viewport) = viewports.get_mut(&id) {
-                        viewport.process_commands(&integration.egui_ctx, commands);
+                    for (id, commands) in viewport_commands {
+                        if let Some(viewport) = viewports.get_mut(&id) {
+                            viewport.process_commands(&integration.egui_ctx, commands);
+                        }
                     }
                 }
             }
 
-            sleep_if_invisible_or_minimized(
-                shared
-                    .borrow()
-                    .viewports
-                    .get(&viewport_id)
-                    .and_then(|viewport| viewport.window.as_deref()),
-            );
-
-            return Ok(if integration.should_close() {
-                EventResult::CloseRequested
+            if let Some(reveal_output) = reveal_output {
+                reveal_output
             } else {
-                EventResult::Wait
-            });
-        }
+                sleep_if_invisible_or_minimized(
+                    shared
+                        .borrow()
+                        .viewports
+                        .get(&viewport_id)
+                        .and_then(|viewport| viewport.window.as_deref()),
+                );
 
-        // ------------------------------------------------------------
-
-        // Runs the update, which could call immediate viewports,
-        // so make sure we hold no locks here!
-        let full_output = integration.update(app.as_mut(), viewport_ui_cb.as_deref(), raw_input);
+                return Ok(if integration.should_close() {
+                    EventResult::CloseRequested
+                } else {
+                    EventResult::Wait
+                });
+            }
+        };
 
         // ------------------------------------------------------------
 
@@ -829,7 +847,27 @@ impl WgpuWinitRunning<'_> {
 
         egui_winit.handle_platform_output_with_event_loop(window, event_loop, platform_output);
 
-        let vsync_secs = if is_visible {
+        let viewport_hides_this_pass = viewport_output
+            .get(&viewport_id)
+            .and_then(|out| winit_integration::last_visible_command(&out.commands))
+            == Some(false);
+        let skip_first_hidden_paint = integration.is_first_frame()
+            && viewport_id == ViewportId::ROOT
+            && viewport_hides_this_pass;
+        let wants_paint = viewport
+            .actions_requested
+            .iter()
+            .any(egui_winit::ActionRequested::wants_paint);
+        if skip_first_hidden_paint {
+            integration.skip_first_show();
+        }
+        if viewport_hides_this_pass {
+            painter.set_revealing(viewport_id, false);
+        }
+
+        let should_paint =
+            (is_visible || revealing_this_pass) && (!viewport_hides_this_pass || wants_paint);
+        let vsync_secs = if should_paint {
             let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
 
             let mut screenshot_commands = vec![];
@@ -897,6 +935,7 @@ impl WgpuWinitRunning<'_> {
             viewports,
             painter,
             viewport_from_window,
+            should_paint.then_some(viewport_id),
         );
 
         // Prune dead viewports:
@@ -1032,10 +1071,13 @@ impl WgpuWinitRunning<'_> {
             }
 
             winit::event::WindowEvent::Occluded(is_occluded) => {
-                if let Some(viewport_id) = viewport_id
-                    && let Some(viewport) = shared.viewports.get_mut(&viewport_id)
-                {
-                    viewport.info.occluded = Some(*is_occluded);
+                if let Some(viewport_id) = viewport_id {
+                    if !*is_occluded {
+                        shared.painter.set_revealing(viewport_id, false);
+                    }
+                    if let Some(viewport) = shared.viewports.get_mut(&viewport_id) {
+                        viewport.info.occluded = Some(*is_occluded);
+                    }
                 }
             }
 
@@ -1335,6 +1377,7 @@ fn render_immediate_viewport(
         viewports,
         painter,
         viewport_from_window,
+        Some(ids.this),
     );
 }
 
@@ -1359,6 +1402,7 @@ fn handle_viewport_output(
     viewports: &mut Viewports,
     painter: &mut egui_wgpu::winit::Painter,
     viewport_from_window: &mut HashMap<WindowId, ViewportId>,
+    painted_viewport_id: Option<ViewportId>,
 ) {
     for (
         viewport_id,
@@ -1378,6 +1422,17 @@ fn handle_viewport_output(
             initialize_or_update_viewport(viewports, ids, class, builder, viewport_ui_cb, painter);
 
         let old_inner_size = viewport.window.as_ref().map(|window| window.inner_size());
+
+        match winit_integration::last_visible_command(&commands) {
+            Some(false) => painter.set_revealing(viewport_id, false),
+            Some(true)
+                if viewport.info.visible() == Some(false)
+                    && painted_viewport_id != Some(viewport_id) =>
+            {
+                painter.prepare_reveal(viewport_id);
+            }
+            Some(true) | None => {}
+        }
 
         viewport.process_commands(egui_ctx, commands);
 
