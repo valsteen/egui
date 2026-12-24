@@ -15,8 +15,126 @@ struct SurfaceState {
     width: u32,
     height: u32,
     resizing: bool,
+
+    /// Set from surface creation and on hidden-to-visible transitions until macOS reports
+    /// `WindowEvent::Occluded(false)`, `get_current_texture()` succeeds, or the viewport hides.
+    revealing: bool,
+
+    /// Forces the next paint to acquire a `CAMetalDrawable` with `presentsWithTransaction = true`
+    /// so the frame commits atomically with `set_visible(true)`.
+    present_next_in_transaction: bool,
+
     needs_reconfigure: bool,
     needs_recreate: bool,
+}
+
+/// Guard that commits and flushes a macOS `CATransaction` on drop so window visibility changes
+/// and a transaction-presented Metal drawable commit together.
+pub struct RevealTransactionGuard {
+    _private: (),
+}
+
+/// Begins a Core Animation transaction for an atomic macOS window reveal.
+pub fn begin_reveal_transaction() -> RevealTransactionGuard {
+    #[cfg(all(target_os = "macos", feature = "macos-window-resize-jitter-fix"))]
+    unsafe {
+        let _: () = objc2::msg_send![objc2::class!(CATransaction), begin];
+    }
+    RevealTransactionGuard { _private: () }
+}
+
+impl Drop for RevealTransactionGuard {
+    fn drop(&mut self) {
+        #[cfg(all(target_os = "macos", feature = "macos-window-resize-jitter-fix"))]
+        unsafe {
+            let _: () = objc2::msg_send![objc2::class!(CATransaction), commit];
+            let _: () = objc2::msg_send![objc2::class!(CATransaction), flush];
+        }
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "macos-window-resize-jitter-fix"))]
+type RevealDrawable = (
+    objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_quartz_core::CAMetalDrawable>>,
+    wgpu::Texture,
+);
+
+#[cfg(not(all(target_os = "macos", feature = "macos-window-resize-jitter-fix")))]
+type RevealDrawable = ((), wgpu::Texture);
+
+#[cfg(all(target_os = "macos", feature = "macos-window-resize-jitter-fix"))]
+fn reset_metal_layer_reveal_flags(surface: &wgpu::Surface<'static>, resizing: bool) {
+    // SAFETY: `as_hal::<Metal>()` returns `None` unless this surface is backed by wgpu's Metal backend.
+    unsafe {
+        if let Some(hal_surface) = surface.as_hal::<wgpu::hal::api::Metal>() {
+            let layer = hal_surface.render_layer().lock();
+            layer.setPresentsWithTransaction(resizing);
+            layer.setAllowsNextDrawableTimeout(false);
+        }
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "macos-window-resize-jitter-fix"))]
+fn acquire_reveal_drawable(
+    surface_state: &SurfaceState,
+    render_state: &RenderState,
+) -> Option<RevealDrawable> {
+    if surface_state.width == 0 || surface_state.height == 0 {
+        return None;
+    }
+    // SAFETY: `as_hal::<Metal>()` guards Metal-specific objects, and `texture_from_raw` wraps
+    // the drawable's texture with matching extent/format for this frame's render pass.
+    unsafe {
+        use objc2_quartz_core::CAMetalDrawable as _;
+
+        let hal_surface = surface_state.surface.as_hal::<wgpu::hal::api::Metal>()?;
+        let (drawable, raw_tex) = {
+            let layer = hal_surface.render_layer().lock();
+            layer.setAllowsNextDrawableTimeout(true);
+            layer.setPresentsWithTransaction(true);
+            let Some(drawable) = layer.nextDrawable() else {
+                log::warn!("Reveal nextDrawable() returned None");
+                return None;
+            };
+            let tex = drawable.texture();
+            (drawable, tex)
+        };
+        let hal_tex = wgpu::hal::metal::Device::texture_from_raw(
+            raw_tex,
+            render_state.target_format,
+            objc2_metal::MTLTextureType::Type2D,
+            1,
+            1,
+            wgpu::hal::CopyExtent {
+                width: surface_state.width,
+                height: surface_state.height,
+                depth: 1,
+            },
+            None,
+        );
+        let desc = wgpu::TextureDescriptor {
+            label: Some("egui_reveal_drawable"),
+            size: wgpu::Extent3d {
+                width: surface_state.width,
+                height: surface_state.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: render_state.target_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        };
+        let wgpu_tex = render_state
+            .device
+            .create_texture_from_hal::<wgpu::hal::api::Metal>(
+                hal_tex,
+                &desc,
+                wgpu::TextureUses::COLOR_TARGET,
+            );
+        Some((drawable, wgpu_tex))
+    }
 }
 
 /// Everything you need to paint egui with [`wgpu`] on [`winit`].
@@ -176,6 +294,10 @@ impl Painter {
             old_state.height,
             old_state.resizing,
         );
+        if let Some(new_state) = self.surfaces.get_mut(&viewport_id) {
+            new_state.revealing = old_state.revealing;
+            new_state.present_next_in_transaction = old_state.present_next_in_transaction;
+        }
         Ok(())
     }
 
@@ -302,6 +424,10 @@ impl Painter {
                 wgpu::CompositeAlphaMode::Auto
             }
         };
+        let start_revealing = cfg!(all(
+            target_os = "macos",
+            feature = "macos-window-resize-jitter-fix"
+        ));
         self.surfaces.insert(
             viewport_id,
             SurfaceState {
@@ -310,6 +436,8 @@ impl Painter {
                 height,
                 alpha_mode,
                 resizing,
+                revealing: start_revealing,
+                present_next_in_transaction: start_revealing,
                 needs_reconfigure: false,
                 needs_recreate: false,
             },
@@ -404,6 +532,40 @@ impl Painter {
                     })
                     .create_view(&wgpu::TextureViewDescriptor::default()),
             );
+        }
+    }
+
+    /// Marks a viewport as starting a hidden-to-visible reveal so the next paint presents
+    /// synchronously in a `CATransaction` and later paints before occlusion updates can still
+    /// acquire a Metal drawable.
+    pub fn prepare_reveal(&mut self, viewport_id: ViewportId) {
+        if !cfg!(all(
+            target_os = "macos",
+            feature = "macos-window-resize-jitter-fix"
+        )) {
+            return;
+        }
+        if let Some(state) = self.surfaces.get_mut(&viewport_id) {
+            state.revealing = true;
+            state.present_next_in_transaction = true;
+        }
+    }
+
+    /// Updates whether a viewport is still inside a reveal window before macOS confirms
+    /// `WindowEvent::Occluded(false)`. Clearing it restores normal layer flags while preserving
+    /// any active resize transaction flag.
+    pub fn set_revealing(&mut self, viewport_id: ViewportId, revealing: bool) {
+        let Some(state) = self.surfaces.get_mut(&viewport_id) else {
+            return;
+        };
+        if state.revealing == revealing && (revealing || !state.present_next_in_transaction) {
+            return;
+        }
+        state.revealing = revealing;
+        if !revealing {
+            state.present_next_in_transaction = false;
+            #[cfg(all(target_os = "macos", feature = "macos-window-resize-jitter-fix"))]
+            reset_metal_layer_reveal_flags(&state.surface, state.resizing);
         }
     }
 
@@ -591,45 +753,91 @@ impl Painter {
             surface_state.needs_reconfigure = false;
         }
 
-        let output_frame = {
-            profiling::scope!("get_current_texture");
-            // This is what vsync-waiting happens on my Mac.
-            let start = web_time::Instant::now();
-            let output_frame = surface_state.surface.get_current_texture();
-            vsync_sec += start.elapsed().as_secs_f32();
-            output_frame
-        };
+        let force_transaction_drawable =
+            core::mem::take(&mut surface_state.present_next_in_transaction);
+        let mut reveal_drawable: Option<RevealDrawable> = None;
 
-        // `None` when there is no frame to present to. A capture is rendered to its own
-        // texture and copied back to the cpu, so it is served even then — that is how a hidden
-        // window, which the compositor gives no surface texture, is screenshotted at all.
-        let output_frame = match output_frame {
-            wgpu::CurrentSurfaceTexture::Success(frame) => Some(frame),
-            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
-                surface_state.needs_reconfigure = true;
-                Some(frame)
+        #[cfg(all(target_os = "macos", feature = "macos-window-resize-jitter-fix"))]
+        if force_transaction_drawable && !capture {
+            let Some(acquired) = acquire_reveal_drawable(surface_state, render_state) else {
+                return vsync_sec;
+            };
+            reveal_drawable = Some(acquired);
+        }
+
+        let output_frame = if reveal_drawable.is_some() {
+            None
+        } else {
+            #[cfg(all(target_os = "macos", feature = "macos-window-resize-jitter-fix"))]
+            if surface_state.revealing && !force_transaction_drawable {
+                reset_metal_layer_reveal_flags(&surface_state.surface, surface_state.resizing);
             }
-            other => {
-                match (*self.config.on_surface_status)(&other) {
-                    SurfaceErrorAction::Reconfigure => {
-                        Self::configure_surface(surface_state, render_state, &self.config.surface);
-                        self.context.request_repaint_of(viewport_id);
-                    }
-                    SurfaceErrorAction::RecreateSurface => {
-                        // Because of ownership, I could not find an easy way to do a full recovery here,
-                        // as that would involve dropping the old surface and creating a new one.
-                        // For now, we defer the recreation to the beginning of the next frame (which
-                        // we ensure to arrive via `request_repaint_of`). A cleaner solution would be
-                        // to untangle the ownership of `RenderState`.
-                        surface_state.needs_recreate = true;
-                        self.context.request_repaint_of(viewport_id);
-                    }
-                    SurfaceErrorAction::SkipFrame => {}
+
+            let output_frame = {
+                profiling::scope!("get_current_texture");
+                // This is what vsync-waiting happens on my Mac.
+                let start = web_time::Instant::now();
+                let output_frame = surface_state.surface.get_current_texture();
+                vsync_sec += start.elapsed().as_secs_f32();
+                output_frame
+            };
+
+            // `None` when there is no frame to present to. A capture is rendered to its own
+            // texture and copied back to the cpu, so it is served even then — that is how a hidden
+            // window, which the compositor gives no surface texture, is screenshotted at all.
+            match output_frame {
+                wgpu::CurrentSurfaceTexture::Success(frame) => {
+                    surface_state.revealing = false;
+                    Some(frame)
                 }
-                if !capture {
-                    return vsync_sec;
+                wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                    surface_state.revealing = false;
+                    surface_state.needs_reconfigure = true;
+                    Some(frame)
                 }
-                None
+                wgpu::CurrentSurfaceTexture::Occluded if surface_state.revealing && !capture => {
+                    #[cfg(all(target_os = "macos", feature = "macos-window-resize-jitter-fix"))]
+                    {
+                        reveal_drawable = acquire_reveal_drawable(surface_state, render_state);
+                        if reveal_drawable.is_none() {
+                            return vsync_sec;
+                        }
+                    }
+                    #[cfg(not(all(
+                        target_os = "macos",
+                        feature = "macos-window-resize-jitter-fix"
+                    )))]
+                    {
+                        return vsync_sec;
+                    }
+                    None
+                }
+                other => {
+                    match (*self.config.on_surface_status)(&other) {
+                        SurfaceErrorAction::Reconfigure => {
+                            Self::configure_surface(
+                                surface_state,
+                                render_state,
+                                &self.config.surface,
+                            );
+                            self.context.request_repaint_of(viewport_id);
+                        }
+                        SurfaceErrorAction::RecreateSurface => {
+                            // Because of ownership, I could not find an easy way to do a full recovery here,
+                            // as that would involve dropping the old surface and creating a new one.
+                            // For now, we defer the recreation to the beginning of the next frame (which
+                            // we ensure to arrive via `request_repaint_of`). A cleaner solution would be
+                            // to untangle the ownership of `RenderState`.
+                            surface_state.needs_recreate = true;
+                            self.context.request_repaint_of(viewport_id);
+                        }
+                        SurfaceErrorAction::SkipFrame => {}
+                    }
+                    if !capture {
+                        return vsync_sec;
+                    }
+                    None
+                }
             }
         };
 
@@ -665,6 +873,8 @@ impl Painter {
                 capture_state.update(&render_state.device, size);
 
                 &capture_state.texture
+            } else if let Some((_, reveal_tex)) = &reveal_drawable {
+                reveal_tex
             } else if let Some(output_frame) = &output_frame {
                 &output_frame.texture
             } else {
@@ -783,7 +993,36 @@ impl Painter {
             screen_capture_state.read_screen_rgba(capture_buffer, capture_data);
         }
 
-        if let Some(output_frame) = output_frame {
+        if let Some((drawable, reveal_tex)) = reveal_drawable {
+            drop(reveal_tex);
+            #[cfg(all(target_os = "macos", feature = "macos-window-resize-jitter-fix"))]
+            {
+                window.pre_present_notify();
+                profiling::scope!("present_reveal_transaction");
+                let start = web_time::Instant::now();
+                unsafe {
+                    use objc2_metal::{
+                        MTLCommandBuffer as _, MTLCommandQueue as _, MTLDrawable as _,
+                    };
+                    if let Some(hal_queue) = render_state.queue.as_hal::<wgpu::hal::api::Metal>()
+                        && let Some(cmd_buf) = hal_queue.as_raw().commandBuffer()
+                    {
+                        cmd_buf.commit();
+                        cmd_buf.waitUntilScheduled();
+                    }
+                    let mtl_drawable: &objc2::runtime::ProtocolObject<
+                        dyn objc2_metal::MTLDrawable,
+                    > = objc2::runtime::ProtocolObject::from_ref(&*drawable);
+                    mtl_drawable.present();
+                }
+                if !force_transaction_drawable {
+                    reset_metal_layer_reveal_flags(&surface_state.surface, surface_state.resizing);
+                }
+                vsync_sec += start.elapsed().as_secs_f32();
+            }
+            #[cfg(not(all(target_os = "macos", feature = "macos-window-resize-jitter-fix")))]
+            let _ = drawable;
+        } else if let Some(output_frame) = output_frame {
             window.pre_present_notify();
 
             profiling::scope!("present");

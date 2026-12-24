@@ -36,7 +36,9 @@ use log::warn;
 
 use super::{
     epi_integration, event_loop_context,
-    winit_integration::{EventResult, PassMode, UserEvent, WinitApp, create_egui_context},
+    winit_integration::{
+        EventResult, PassMode, UserEvent, WinitApp, create_egui_context, last_visible_command,
+    },
 };
 use crate::epaint::textures::TexturesDelta;
 use crate::{
@@ -716,11 +718,73 @@ impl GlowWinitRunning<'_> {
             (raw_input, viewport_ui_cb, is_visible, show_ui)
         };
 
-        if !show_ui {
+        let mut revealing_this_pass = false;
+        let clear_before_update;
+        let clear_color;
+        let full_output = if show_ui {
+            // HACK: In order to get the right clear_color, the system theme needs to be set, which
+            // usually only happens in the `update` call. So we call Options::begin_pass early
+            // to set the right theme. Without this there would be a black flash on the first frame.
+            self.integration
+                .egui_ctx
+                .options_mut(|opt| opt.begin_pass(&raw_input));
+            clear_color = self
+                .app
+                .clear_color(&self.integration.egui_ctx.global_style().visuals);
+
+            let has_many_viewports = self.glutin.borrow().viewports.len() > 1;
+            clear_before_update = !has_many_viewports; // HACK: for some reason, an early clear doesn't "take" on Mac with multiple viewports.
+
+            if is_visible && clear_before_update {
+                // clear before we call update, so users can paint between clear-color and egui windows:
+
+                let mut glutin = self.glutin.borrow_mut();
+                let GlutinWindowContext {
+                    viewports,
+                    current_gl_context,
+                    not_current_gl_context,
+                    current_viewport,
+                    ..
+                } = &mut *glutin;
+                let viewport = &viewports[&viewport_id];
+                let Some(window) = viewport.window.as_ref() else {
+                    return Ok(EventResult::Wait);
+                };
+                let Some(gl_surface) = viewport.gl_surface.as_ref() else {
+                    return Ok(EventResult::Wait);
+                };
+
+                let screen_size_in_pixels: [u32; 2] = window.inner_size().into();
+
+                {
+                    frame_timer.pause();
+                    change_gl_context(
+                        current_gl_context,
+                        not_current_gl_context,
+                        current_viewport,
+                        viewport_id,
+                        gl_surface,
+                    );
+                    frame_timer.resume();
+                }
+
+                self.painter
+                    .borrow()
+                    .clear(screen_size_in_pixels, clear_color);
+            }
+
+            // ------------------------------------------------------------
+            // The update function, which could call immediate viewports,
+            // so make sure we don't hold any locks here required by the immediate viewports rendeer.
+
+            self.integration
+                .update(self.app.as_mut(), viewport_ui_cb.as_deref(), raw_input)
+        } else {
             // Nothing will be shown, so we run no egui pass at all.
             // That way all ui state is left untouched, and is still there
             // when this viewport becomes visible again.
             let is_root_viewport = viewport_ui_cb.is_none();
+            let mut reveal_output = None;
             if is_root_viewport {
                 // The app logic keeps ticking, so it can e.g. ask to be shown again:
                 let egui::LogicOutput {
@@ -730,99 +794,61 @@ impl GlowWinitRunning<'_> {
                     .integration
                     .update_logic_only(self.app.as_mut(), raw_input);
 
-                let mut glutin = self.glutin.borrow_mut();
-                if let Some(viewport) = glutin.viewports.get_mut(&viewport_id) {
-                    viewport.info.events.clear(); // they should have been processed
-                    if let Some(window) = viewport.window.clone()
-                        && let Some(egui_winit) = viewport.egui_winit.as_mut()
-                    {
-                        egui_winit.handle_platform_output_with_event_loop(
-                            &window,
-                            event_loop,
-                            platform_output,
-                        );
-                    }
-                }
-                for (id, commands) in viewport_commands {
-                    if let Some(viewport) = glutin.viewports.get_mut(&id) {
-                        viewport.process_commands(&self.integration.egui_ctx, commands);
-                    }
-                }
-            }
-
-            sleep_if_invisible_or_minimized(
-                self.glutin
-                    .borrow()
-                    .viewports
+                let final_visibility = viewport_commands
                     .get(&viewport_id)
-                    .and_then(|viewport| viewport.window.as_deref()),
-            );
+                    .and_then(|commands| last_visible_command(commands));
 
-            return Ok(if self.integration.should_close() {
-                EventResult::CloseRequested
-            } else {
-                EventResult::Wait
-            });
-        }
-
-        // HACK: In order to get the right clear_color, the system theme needs to be set, which
-        // usually only happens in the `update` call. So we call Options::begin_pass early
-        // to set the right theme. Without this there would be a black flash on the first frame.
-        self.integration
-            .egui_ctx
-            .options_mut(|opt| opt.begin_pass(&raw_input));
-        let clear_color = self
-            .app
-            .clear_color(&self.integration.egui_ctx.global_style().visuals);
-
-        let has_many_viewports = self.glutin.borrow().viewports.len() > 1;
-        let clear_before_update = !has_many_viewports; // HACK: for some reason, an early clear doesn't "take" on Mac with multiple viewports.
-
-        if is_visible && clear_before_update {
-            // clear before we call update, so users can paint between clear-color and egui windows:
-
-            let mut glutin = self.glutin.borrow_mut();
-            let GlutinWindowContext {
-                viewports,
-                current_gl_context,
-                not_current_gl_context,
-                current_viewport,
-                ..
-            } = &mut *glutin;
-            let viewport = &viewports[&viewport_id];
-            let Some(window) = viewport.window.as_ref() else {
-                return Ok(EventResult::Wait);
-            };
-            let Some(gl_surface) = viewport.gl_surface.as_ref() else {
-                return Ok(EventResult::Wait);
-            };
-
-            let screen_size_in_pixels: [u32; 2] = window.inner_size().into();
-
-            {
-                frame_timer.pause();
-                change_gl_context(
-                    current_gl_context,
-                    not_current_gl_context,
-                    current_viewport,
-                    viewport_id,
-                    gl_surface,
-                );
-                frame_timer.resume();
+                if final_visibility == Some(true) {
+                    revealing_this_pass = true;
+                    reveal_output = Some(self.integration.update_ui_after_reveal_logic(
+                        self.app.as_mut(),
+                        platform_output,
+                        viewport_commands,
+                    ));
+                } else {
+                    let mut glutin = self.glutin.borrow_mut();
+                    if let Some(viewport) = glutin.viewports.get_mut(&viewport_id) {
+                        viewport.info.events.clear(); // they should have been processed
+                        if let Some(window) = viewport.window.clone()
+                            && let Some(egui_winit) = viewport.egui_winit.as_mut()
+                        {
+                            egui_winit.handle_platform_output_with_event_loop(
+                                &window,
+                                event_loop,
+                                platform_output,
+                            );
+                        }
+                    }
+                    for (id, commands) in viewport_commands {
+                        if let Some(viewport) = glutin.viewports.get_mut(&id) {
+                            viewport.process_commands(&self.integration.egui_ctx, commands);
+                        }
+                    }
+                }
             }
 
-            self.painter
-                .borrow()
-                .clear(screen_size_in_pixels, clear_color);
-        }
+            if let Some(reveal_output) = reveal_output {
+                clear_before_update = false;
+                clear_color = self
+                    .app
+                    .clear_color(&self.integration.egui_ctx.global_style().visuals);
+                reveal_output
+            } else {
+                sleep_if_invisible_or_minimized(
+                    self.glutin
+                        .borrow()
+                        .viewports
+                        .get(&viewport_id)
+                        .and_then(|viewport| viewport.window.as_deref()),
+                );
 
-        // ------------------------------------------------------------
-        // The update function, which could call immediate viewports,
-        // so make sure we don't hold any locks here required by the immediate viewports rendeer.
-
-        let full_output =
-            self.integration
-                .update(self.app.as_mut(), viewport_ui_cb.as_deref(), raw_input);
+                return Ok(if self.integration.should_close() {
+                    EventResult::CloseRequested
+                } else {
+                    EventResult::Wait
+                });
+            }
+        };
 
         // ------------------------------------------------------------
 
@@ -868,7 +894,22 @@ impl GlowWinitRunning<'_> {
 
         egui_winit.handle_platform_output_with_event_loop(&window, event_loop, platform_output);
 
-        if is_visible {
+        let root_hides_this_pass = viewport_output
+            .get(&ViewportId::ROOT)
+            .and_then(|out| last_visible_command(&out.commands))
+            == Some(false);
+        let skip_first_hidden_paint = integration.is_first_frame() && root_hides_this_pass;
+        let wants_paint = viewport
+            .actions_requested
+            .iter()
+            .any(egui_winit::ActionRequested::wants_paint);
+        if skip_first_hidden_paint {
+            integration.skip_first_show();
+        }
+
+        let should_paint =
+            (is_visible || revealing_this_pass) && (!skip_first_hidden_paint || wants_paint);
+        if should_paint {
             let clipped_primitives = integration.egui_ctx.tessellate(shapes, pixels_per_point);
 
             {
@@ -886,7 +927,7 @@ impl GlowWinitRunning<'_> {
 
             let screen_size_in_pixels: [u32; 2] = window.inner_size().into();
 
-            if !clear_before_update {
+            if !clear_before_update || !is_visible {
                 painter.clear(screen_size_in_pixels, clear_color);
             }
 
